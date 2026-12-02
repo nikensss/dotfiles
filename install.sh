@@ -18,16 +18,22 @@ setup_colors() {
     GREEN=""
     YELLOW=""
     BLUE=""
+    LBLUE=""
     BOLD=""
     RESET=""
   fi
 }
 setup_colors
 
-echo "${GREEN}Cloning nikensss/dotfiles...${RESET}"
-git clone https://github.com/nikensss/dotfiles.git $HOME/dotfiles
-cd $HOME/dotfiles
-git checkout automating
+dotfiles_dir="$HOME/repos/dotfiles"
+if [ -d "$dotfiles_dir" ]; then
+  echo "${LBLUE}dotfiles already cloned at $dotfiles_dir${RESET}"
+else
+  echo "${GREEN}Cloning nikensss/dotfiles...${RESET}"
+  mkdir -p "$HOME/repos"
+  git clone https://github.com/nikensss/dotfiles.git "$dotfiles_dir"
+fi
+cd "$dotfiles_dir" || exit 1
 
 echo "${BLUE}Checking platform${RESET}"
 platform=$(uname)

@@ -21,32 +21,10 @@ if ! grep -qi ubuntu /etc/os-release 2>/dev/null; then
   exit 1
 fi
 
-setup_colors() {
-  # Only use colors if connected to a terminal
-  if [ -t 1 ]; then
-    RED=$(printf '\033[31m')
-    GREEN=$(printf '\033[32m')
-    YELLOW=$(printf '\033[33m')
-    CYAN=$(printf '\033[36m')
-    BLUE=$(printf '\033[34m')
-    LBLUE=$(printf '\033[94m')
-    BOLD=$(printf '\033[1m')
-    RESET=$(printf '\033[m')
-  else
-    RED=""
-    GREEN=""
-    YELLOW=""
-    BLUE=""
-    BOLD=""
-    RESET=""
-  fi
-}
-setup_colors
+source "$(dirname "${BASH_SOURCE[0]}")/setup-common.sh"
 
 echo "${GREEN}Running Ubuntu setup script${RESET}"
 echo "${LBLUE}Ubuntu version: $(lsb_release -d | cut -f2)${RESET}"
-
-dir=$(pwd)
 
 # Add necessary PPAs and repositories
 echo "${BLUE}Adding repositories...${RESET}"
@@ -225,123 +203,4 @@ if ! command -v tldr &> /dev/null; then
   npm i -g tldr
 fi
 
-echo "${GREEN}tmux plugin manager and themes${RESET}"
-if [ ! -d ~/.tmux/plugins/tpm ]; then
-  git clone https://github.com/tmux-plugins/tpm ~/.tmux/plugins/tpm
-else
-  echo "${LBLUE}tpm already installed${RESET}"
-fi
-
-if [ ! -d ~/.tmux-themepack ]; then
-  git clone https://github.com/jimeh/tmux-themepack.git ~/.tmux-themepack
-else
-  echo "${LBLUE}tmux-themepack already installed${RESET}"
-fi
-
-mkdir -p ~/repos && cd ~/repos
-
-if [ ! -d ~/repos/vscode-js-debug ]; then
-  echo "${GREEN}Installing vscode-js-debug${RESET}"
-  cd ~/repos
-  git clone git@github.com:microsoft/vscode-js-debug.git
-  cd vscode-js-debug
-  npm install --legacy-peer-deps
-  npx gulp dapDebugServer
-  cd ~
-fi
-
-if [ ! -d ~/.oh-my-zsh ]; then
-  echo "${BLUE}Installing oh-my-zsh${RESET}"
-  sh -c "$(wget https://raw.githubusercontent.com/ohmyzsh/ohmyzsh/master/tools/install.sh -O -)" "" --unattended
-else
-  echo "${LBLUE}oh-my-zsh already installed${RESET}"
-fi
-
-echo "${GREEN}Installing oh-my-zsh plugins${RESET}"
-if [ ! -d "${ZSH_CUSTOM:-$HOME/.oh-my-zsh/custom}/plugins/zsh-syntax-highlighting" ]; then
-  git clone https://github.com/zsh-users/zsh-syntax-highlighting.git ${ZSH_CUSTOM:-$HOME/.oh-my-zsh/custom}/plugins/zsh-syntax-highlighting
-else
-  echo "${LBLUE}zsh-syntax-highlighting already installed${RESET}"
-fi
-
-if [ ! -d "${ZSH_CUSTOM:-$HOME/.oh-my-zsh/custom}/plugins/zsh-autosuggestions" ]; then
-  git clone https://github.com/zsh-users/zsh-autosuggestions ${ZSH_CUSTOM:-$HOME/.oh-my-zsh/custom}/plugins/zsh-autosuggestions
-else
-  echo "${LBLUE}zsh-autosuggestions already installed${RESET}"
-fi
-
-if [ ! -d "${ZSH_CUSTOM:-$HOME/.oh-my-zsh/custom}/plugins/zsh-vi-mode" ]; then
-  git clone https://github.com/jeffreytse/zsh-vi-mode ${ZSH_CUSTOM:-$HOME/.oh-my-zsh/custom}/plugins/zsh-vi-mode
-else
-  echo "${LBLUE}zsh-vi-mode already installed${RESET}"
-fi
-
-echo "${CYAN}Installing power10k theme${RESET}"
-if [ ! -d "${ZSH_CUSTOM:-$HOME/.oh-my-zsh/custom}/themes/powerlevel10k" ]; then
-  git clone --depth=1 https://github.com/romkatv/powerlevel10k.git ${ZSH_CUSTOM:-$HOME/.oh-my-zsh/custom}/themes/powerlevel10k
-else
-  echo "${LBLUE}powerlevel10k already installed${RESET}"
-fi
-
-# Return to the dotfiles directory
-cd $(dirname "$0")
-dir=$(pwd)
-
-olddir=$HOME/dotfiles_old
-oldconfig=$HOME/oldconfig
-files="tmux.conf tmux.conf.local zshrc p10k.zsh zsh_aliases zsh_functions gitconfig"
-config="nvim"
-
-mkdir -p $olddir
-cd $HOME
-
-echo "${BLUE}Creating symlink for ~/bin${RESET}"
-if [ ! -L ~/bin ] && [ ! -d ~/bin ]; then
-  ln -s $dir/bin bin
-else
-  echo "${LBLUE}~/bin already exists${RESET}"
-fi
-
-echo "${BLUE}Updating dotfiles${RESET}"
-for file in $files; do
-  if [ -f ~/.$file ] || [ -L ~/.$file ]; then
-    echo "${LBLUE}Backing up $file to $olddir${RESET}"
-    mv ~/.$file $olddir/.$file.bak 2>/dev/null || true
-  fi
-  echo "${CYAN}Creating symlink to $file${RESET}"
-  ln -s $dir/$file .$file
-done
-
-# symlinks for .config
-mkdir -p ~/oldconfig
-mkdir -p ~/.config
-cd ~/.config
-
-for file in $config; do
-  if [ -d $file ] || [ -L $file ]; then
-    echo "${LBLUE}Backing up $file to $oldconfig${RESET}"
-    mv $file $oldconfig 2>/dev/null || true
-  fi
-  echo "${CYAN}Creating symlink to $file${RESET}"
-  ln -s $dir/$file $file
-done
-
-cd $HOME
-echo "${BLUE}restoring Claude statusline${RESET}"
-$dir/bin/claude-statusline-restore || echo "${YELLOW}statusline restore skipped (install jq, then run: claude-statusline-restore)${RESET}"
-
-echo "${BLUE}installing Claude herd hooks${RESET}"
-$dir/bin/claude-herd-install || echo "${YELLOW}herd hooks skipped (install jq, then run: claude-herd-install)${RESET}"
-
-echo "${YELLOW}changing shell...${RESET}"
-zsh=$(command -v zsh)
-if ! chsh -s "$zsh"; then
-  fmt_error "chsh command unsuccessful. Change your default shell manually."
-else
-  export SHELL="$zsh"
-  echo "${GREEN}Shell successfully changed to '$zsh'.${RESET}"
-fi
-
-cd $HOME
-echo "${GREEN}We are done! 🥳${RESET}"
-exec zsh -l
+run_common_setup

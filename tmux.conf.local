@@ -13,25 +13,25 @@ bind-key -r C-f run-shell "tmux neww ~/bin/tmux-sessionizer"
 bind-key -r C-k run-shell "tmux neww ~/bin/tmux-unsessionizer"
 
 # tmux-linear-ticket: switch to or create a window for a Linear ticket
-bind-key t run-shell "tmux neww ~/repos/dotfiles/bin/tmux-linear-ticket"
-bind-key C-t run-shell "tmux neww ~/repos/dotfiles/bin/tmux-linear-ticket"
-bind-key T run-shell "tmux neww ~/repos/dotfiles/bin/tmux-linear-cleanup"
+bind-key t run-shell "tmux neww ~/bin/tmux-linear-ticket"
+bind-key C-t run-shell "tmux neww ~/bin/tmux-linear-ticket"
+bind-key T run-shell "tmux neww ~/bin/tmux-linear-cleanup"
 
 # tmux-window-picker: fzf across all windows in all sessions
-bind-key C-w run-shell "tmux neww ~/repos/dotfiles/bin/tmux-window-picker"
+bind-key C-w run-shell "tmux neww ~/bin/tmux-window-picker"
 
 # tmux-claude-herd: popup showing every Claude Code agent, what it is doing, and a live
 # miniature of its screen. One keystroke (the [x] label on the row) jumps to it.
 # M-a is a ROOT binding - no prefix, closest thing to nvim's alt+i terminal. Drop that
 # line if you ever need alt+a inside a program.
-bind-key a run-shell "~/repos/dotfiles/bin/tmux-claude-herd"
-bind-key -n M-a run-shell "~/repos/dotfiles/bin/tmux-claude-herd"
+bind-key a run-shell "~/bin/tmux-claude-herd"
+bind-key -n M-a run-shell "~/bin/tmux-claude-herd"
 
 # tmux-pr-herd: the same popup for the open pull requests of the repo in this pane - what
 # each one is waiting on, and its unresolved review threads in the miniature.
 # M-p is a ROOT binding, same reasoning as M-a above. There is no prefix twin for this one:
 # prefix-p is paste-buffer and prefix-C-p is the last-session toggle below.
-bind-key -n M-p run-shell "~/repos/dotfiles/bin/tmux-pr-herd"
+bind-key -n M-p run-shell "~/bin/tmux-pr-herd"
 
 # enter copy mode without releasing ctrl
 bind-key C-[ copy-mode
