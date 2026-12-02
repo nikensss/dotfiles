@@ -72,52 +72,47 @@ case "$ticket_id_lower" in
         ;;
 esac
 
+# Run as the pane's own command, not via send-keys, which races the new shell's startup.
+# The INT trap lets Ctrl-C stop the command and fall through to the shell instead of closing the pane.
+then_shell() {
+    printf 'trap : INT; %s; exec %s' "$1" "$SHELL"
+}
+
 ensure_shared_session() {
     if [[ ! -d "$shared_dir" ]]; then
         git clone "$shared_remote" "$shared_dir"
     fi
 
     if ! tmux has-session -t="$shared_session" 2>/dev/null; then
-        tmux new-session -ds "$shared_session" -c "$shared_dir" -n "$shared_session"
-        tmux send-keys -t "$shared_session:$shared_session" "pnpm :ci && pnpm :build" Enter
+        tmux new-session -ds "$shared_session" -c "$shared_dir" -n "$shared_session" \
+            "$SHELL" -ic "$(then_shell "pnpm :ci && pnpm :build")"
     fi
 }
 
 open_shared_session() {
     current_session=$(tmux display-message -p '#S')
     picker_window=""
-    new_window=false
 
     if [[ "$current_session" == "$shared_session" ]]; then
         picker_window=$(tmux display-message -p '#{window_index}')
     fi
 
+    claude_cmd="claude \"/teifi-dev:scoping $ticket_id_lower\""
+
     if ! tmux list-windows -t "$shared_session" -F '#{window_name}' | grep -qxF "$ticket_id_lower"; then
-        tmux new-window -d -t "$shared_session:" -n "$ticket_id_lower" -c "$shared_dir"
-        new_window=true
+        tmux new-window -d -t "$shared_session:" -n "$ticket_id_lower" -c "$shared_dir" \
+            "$SHELL" -ic "$(then_shell "$claude_cmd")"
+    else
+        pane_cmd=$(tmux display-message -p -t "$shared_session:=$ticket_id_lower" '#{pane_current_command}')
+        case "$pane_cmd" in
+            zsh|bash|fish|sh) tmux send-keys -t "$shared_session:=$ticket_id_lower" "$claude_cmd" Enter ;;
+        esac
     fi
 
     if [[ -z "$picker_window" ]]; then
         tmux switch-client -t "$shared_session"
     fi
     tmux select-window -t "$shared_session:=$ticket_id_lower"
-
-    claude_cmd="claude \"/teifi-dev:scoping $ticket_id_lower\""
-    send_claude=false
-
-    if [[ "$new_window" == "true" ]]; then
-        sleep 0.2
-        send_claude=true
-    else
-        pane_cmd=$(tmux display-message -p -t "$shared_session:=$ticket_id_lower" '#{pane_current_command}')
-        case "$pane_cmd" in
-            zsh|bash|fish|sh) send_claude=true ;;
-        esac
-    fi
-
-    if [[ "$send_claude" == "true" ]]; then
-        tmux send-keys -t "$shared_session:=$ticket_id_lower" "$claude_cmd"
-    fi
 
     if [[ -n "$picker_window" ]]; then
         tmux kill-window -t "$shared_session:$picker_window"
@@ -128,11 +123,10 @@ open_dedicated_session() {
     local repo_dir="$1"
 
     if ! tmux has-session -t="$ticket_id_lower" 2>/dev/null; then
-        tmux new-session -ds "$ticket_id_lower" -c "$repo_dir" -n "nvim"
-        tmux new-window -t "$ticket_id_lower" -n "claude" -c "$repo_dir"
-        tmux select-window -t "$ticket_id_lower:nvim"
-        tmux send-keys -t "$ticket_id_lower:nvim" "pnpm :ci && pnpm :build" Enter
-        tmux send-keys -t "$ticket_id_lower:claude" "claude" Enter
+        tmux new-session -ds "$ticket_id_lower" -c "$repo_dir" -n "nvim" \
+            "$SHELL" -ic "$(then_shell "pnpm :ci && pnpm :build")"
+        tmux new-window -d -t "$ticket_id_lower" -n "claude" -c "$repo_dir" \
+            "$SHELL" -ic "$(then_shell claude)"
     fi
 
     tmux switch-client -t "$ticket_id_lower"
