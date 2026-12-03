@@ -4,7 +4,7 @@ if [[ -r "${XDG_CACHE_HOME:-$HOME/.cache}/p10k-instant-prompt-${(%):-%n}.zsh" ]]
 fi
 
 if [[ -f ~/.env ]]; then
-  source ~/.env
+  set -a; source ~/.env; set +a
 fi
 
 setopt EXTENDED_HISTORY

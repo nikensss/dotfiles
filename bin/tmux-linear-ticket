@@ -136,8 +136,7 @@ setup_repo_wm() {
     local repo_dir="$1"
     cp "$workmate_dir/.env" "$repo_dir/.env"
     cp "$workmate_dir/shopify.app.toml" "$repo_dir/shopify.app.toml"
-    ln -s ../.env "$repo_dir/web/.env"
-    ln -s ../.env "$repo_dir/web/frontend/.env"
+    ln -s ../../.env "$repo_dir/apps/web/.env"
 }
 
 setup_repo_nai() {
