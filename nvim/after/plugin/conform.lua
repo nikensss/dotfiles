@@ -5,15 +5,25 @@ local function package_cwd(self, ctx)
 	return vim.fs.root(ctx.dirname, { 'package.json' }) or default_prettier_cwd(self, ctx)
 end
 
+local oxfmt_config_files = {
+	'.oxfmtrc.json',
+	'.oxfmtrc.jsonc',
+	'oxfmt.config.ts',
+	'oxfmt.config.mts',
+	'oxfmt.config.js',
+	'oxfmt.config.mjs',
+}
+
 local prettier = { 'prettierd', 'prettier', stop_after_first = true }
-local biome_or_prettier = { 'biome', 'prettierd', 'prettier', stop_after_first = true }
+local oxfmt_or_prettier = { 'oxfmt', 'prettierd', 'prettier', stop_after_first = true }
+local biome_or_prettier = { 'oxfmt', 'biome', 'prettierd', 'prettier', stop_after_first = true }
 
 conform.setup({
 	formatters_by_ft = {
 		cpp = { 'clang-format' },
 		css = biome_or_prettier,
 		gleam = { 'gleam' },
-		graphql = prettier,
+		graphql = oxfmt_or_prettier,
 		html = prettier,
 		javascript = biome_or_prettier,
 		javascriptreact = biome_or_prettier,
@@ -27,6 +37,14 @@ conform.setup({
 		yaml = prettier,
 	},
 	formatters = {
+		oxfmt = {
+			condition = function(self, ctx)
+				return vim.fs.root(ctx.dirname, oxfmt_config_files) ~= nil
+			end,
+			cwd = function(self, ctx)
+				return vim.fs.root(ctx.dirname, oxfmt_config_files)
+			end,
+		},
 		biome = {
 			condition = function(self, ctx)
 				return vim.fs.find(
