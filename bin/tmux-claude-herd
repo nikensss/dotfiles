@@ -467,7 +467,7 @@ render() {
     fi
 
     # Column widths, shared with the legend header built in ui(). W_LOC has to hold the
-    # longest "session:window (index)" - 28 fits "elc-teifi-apps:claude (2)" with room.
+    # longest "session:window (index)" - 28 fits "a-long-repo-name:claude (2)" with room.
     local sub_w=$(( ${FZF_COLUMNS:-100} - W_LABEL - W_STATUS - W_AGE - W_LOC - 2 ))
     (( sub_w < 20 )) && sub_w=20
 

@@ -56,12 +56,11 @@ if [[ -n "$cwd" && -d "$cwd" ]]; then
   fi
 fi
 
-# Linear workspace slug — used to build clickable ticket links.
-# Change this to your team's slug (the part after linear.app/ in any of your ticket URLs).
-LINEAR_ORG_SLUG="teifi"
+# Ticket links need LINEAR_WORKSPACE (the slug after linear.app/), set in ~/.env.
+[[ -z "${LINEAR_WORKSPACE:-}" && -f ~/.env ]] && source ~/.env
 
-# Extract ticket id (wm-1234, WM-2882, etc.) when present; else use truncated full branch.
-# When a ticket is found, also build the Linear URL so we can hyperlink it via OSC 8.
+# Extract ticket id (abc-1234, ABC-1234, etc.) when present; else use truncated full branch.
+# When a ticket is found and LINEAR_WORKSPACE is set, build the Linear URL to hyperlink it via OSC 8.
 display_branch=""
 ticket_url=""
 if [[ -n "$branch" ]]; then
@@ -69,7 +68,7 @@ if [[ -n "$branch" ]]; then
   if [[ -n "$ticket" ]]; then
     display_branch="$ticket"
     ticket_upper=$(printf '%s' "$ticket" | tr '[:lower:]' '[:upper:]')
-    ticket_url="https://linear.app/${LINEAR_ORG_SLUG}/issue/${ticket_upper}"
+    [[ -n "${LINEAR_WORKSPACE:-}" ]] && ticket_url="https://linear.app/${LINEAR_WORKSPACE}/issue/${ticket_upper}"
   else
     if [[ ${#branch} -gt 24 ]]; then
       display_branch="${branch:0:23}…"

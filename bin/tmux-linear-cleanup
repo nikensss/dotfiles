@@ -1,9 +1,32 @@
 #!/usr/bin/env bash
 
-# List ticket clones under ~/repos/wm-* and ~/repos/nai-* and let you pick ones to delete.
-# Kills the corresponding tmux session and removes the directory.
+# List ticket clones (~/repos/<prefix>-<n>, prefixes from LINEAR_TICKET_REPOS in ~/.env) and let
+# you pick ones to delete. Kills the corresponding tmux session and removes the directory.
 
-clones=$(find ~/repos -maxdepth 1 -type d \( -iname 'wm-*' -o -iname 'nai-*' \) 2>/dev/null | sort | xargs -I{} basename {} 2>/dev/null | tr '[:upper:]' '[:lower:]')
+[[ -z "$LINEAR_TICKET_REPOS" && -f ~/.env ]] && source ~/.env
+
+prefixes=()
+for entry in $LINEAR_TICKET_REPOS; do
+    prefixes+=("${entry%%=*}")
+done
+
+if (( ${#prefixes[@]} == 0 )); then
+    tmux display-message "tmux-linear-cleanup: LINEAR_TICKET_REPOS not set"
+    exit 1
+fi
+
+is_ticket_clone() {
+    local name="${1,,}" prefix
+    for prefix in "${prefixes[@]}"; do
+        [[ "$name" =~ ^${prefix}-[0-9]+$ ]] && return 0
+    done
+    return 1
+}
+
+clones=$(for dir in ~/repos/*/; do
+    name=$(basename "$dir")
+    is_ticket_clone "$name" && echo "${name,,}"
+done | sort)
 
 if [[ -z "$clones" ]]; then
     tmux display-message "tmux-linear-cleanup: no ticket clones found"
@@ -32,7 +55,7 @@ fi
 # hang (rm -rfv would flood the screen; the awk counter keeps it to one line).
 remove_dir() {
     local dir="$1"
-    [[ ("$dir" == "$HOME/repos/wm-"* || "$dir" == "$HOME/repos/nai-"*) && -d "$dir" ]] || return 0
+    [[ "$dir" == "$HOME/repos/"* && -d "$dir" ]] && is_ticket_clone "$(basename "$dir")" || return 0
     local size
     size=$(du -sh "$dir" 2>/dev/null | cut -f1)
     printf "  removing %s (%s)\n" "$dir" "${size:-?}"

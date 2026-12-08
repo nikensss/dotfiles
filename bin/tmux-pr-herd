@@ -41,7 +41,7 @@
 #   pr        the PR number. Two open PRs really can share one ticket, so this is the only
 #             identifier that is always unique
 #   state     what the PR is waiting on - draft, changes, ci, conflict, approved, review
-#   ticket    the ticket key parsed out of the title (NAI-651), or the whole title when
+#   ticket    the ticket key parsed out of the title (ABC-123), or the whole title when
 #             there is no key to parse
 #   stack     position in its stack of PRs, bottom first, or "—" when it stands alone. Read
 #             off the base branches, so it does not care how the titles are written
@@ -399,12 +399,12 @@ fetcher() {
 # this same projection, by field number. New cells go after it, never in front of it.
 #
 # The ticket is the first Linear-style key found anywhere in the title, which covers both
-# shapes that occur in practice: "[NAI-651] ..." and "feat(checkout): ... (LIP-394)". A
+# shapes that occur in practice: "[ABC-123] ..." and "feat(checkout): ... (XYZ-45)". A
 # title with no key at all keeps the whole title.
 #
 # STACKS
 #
-# A stack is read off the base-branch graph, not off the title. "[NAI-705] (A)" is one person's
+# A stack is read off the base-branch graph, not off the title. "[ABC-705] (A)" is one person's
 # convention and the letter would be missed for everyone who writes "(1/7)", "part 2", or
 # nothing at all; a PR based on another open PR's branch is what a stack IS, whatever the title
 # says. So: head branch -> PR gives the child-to-parent edge through baseRefName, walking up to

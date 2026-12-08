@@ -69,7 +69,7 @@ def clipw($n):
 
 # clipleft <n>: elide a path from the LEFT at a "/" boundary. The basename is the half you
 # recognise, so "…/prisma/migrations/20260806_x/migration.sql" beats a right-truncated
-# "apps/web-rms/prisma/migrations/2026080…".
+# "apps/api/prisma/migrations/2026080…".
 def clipleft($n):
   . as $s
   | if ($s|dw) <= $n then $s

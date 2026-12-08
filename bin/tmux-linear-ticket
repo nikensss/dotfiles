@@ -1,14 +1,11 @@
 #!/usr/bin/env bash
 
-# Select a Linear ticket assigned to you.
-# wm-* tickets:
-#   - Dev Scoping: open a window in the shared "workmate" session
-#   - All other: clone workmate, set up env files, create a dedicated session
-# nai-* tickets:
-#   - Dev Scoping: open a window in the shared "elc-teifi-apps" session
-#   - All other: clone elc-teifi-apps into a dedicated dir, create a dedicated session
+# Select a Linear ticket assigned to you. Its prefix picks a repo from LINEAR_TICKET_REPOS
+# ("prefix=remote ...", set in ~/.env), shared as ~/repos/<repo> in a tmux session of that name.
+#   - Dev Scoping: open a window in the shared session
+#   - All other: clone into ~/repos/<ticket>, copy local config files, create a dedicated session
 
-[[ -z "$LINEAR_API_KEY" && -f ~/.env ]] && source ~/.env
+[[ ( -z "$LINEAR_API_KEY" || -z "$LINEAR_TICKET_REPOS" ) && -f ~/.env ]] && source ~/.env
 LINEAR_API_KEY="${LINEAR_API_KEY:-$(cat ~/.config/linear/token 2>/dev/null)}"
 
 if [[ -z "$LINEAR_API_KEY" ]]; then
@@ -50,27 +47,19 @@ ticket_id_lower="${ticket_id,,}"
 ticket_status=$(echo "$issues" | awk -F'\t' -v id="$ticket_id" '$1 == id { gsub(/^\[|\]$/, "", $2); print $2 }')
 branch_name=$(echo "$issues" | awk -F'\t' -v id="$ticket_id" '$1 == id { print $4 }')
 
-workmate_dir="$HOME/repos/workmate"
-workmate_remote="git@github.com:Teifi-Digital/workmate.git"
-elc_teifi_apps_dir="$HOME/repos/elc-teifi-apps"
-elc_teifi_apps_remote="git@github.com:Teifi-Digital/elc-teifi-apps.git"
+ticket_prefix="${ticket_id_lower%%-*}"
+shared_remote=""
+for entry in $LINEAR_TICKET_REPOS; do
+    [[ "${entry%%=*}" == "$ticket_prefix" ]] && shared_remote="${entry#*=}"
+done
 
-case "$ticket_id_lower" in
-    wm-*)
-        shared_remote="$workmate_remote"
-        shared_dir="$workmate_dir"
-        shared_session="workmate"
-        ;;
-    nai-*)
-        shared_remote="$elc_teifi_apps_remote"
-        shared_dir="$elc_teifi_apps_dir"
-        shared_session="elc-teifi-apps"
-        ;;
-    *)
-        tmux display-message "tmux-linear-ticket: unknown ticket prefix for '$ticket_id'"
-        exit 1
-        ;;
-esac
+if [[ -z "$shared_remote" ]]; then
+    tmux display-message "tmux-linear-ticket: no repo for prefix '$ticket_prefix' in LINEAR_TICKET_REPOS"
+    exit 1
+fi
+
+shared_session=$(basename "$shared_remote" .git)
+shared_dir="$HOME/repos/$shared_session"
 
 # Run as the pane's own command, not via send-keys, which races the new shell's startup.
 # The INT trap lets Ctrl-C stop the command and fall through to the shell instead of closing the pane.
@@ -97,7 +86,8 @@ open_shared_session() {
         picker_window=$(tmux display-message -p '#{window_index}')
     fi
 
-    claude_cmd="claude \"/teifi-dev:scoping $ticket_id_lower\""
+    claude_cmd="claude"
+    [[ -n "$LINEAR_SCOPING_SKILL" ]] && claude_cmd="claude \"$LINEAR_SCOPING_SKILL $ticket_id_lower\""
 
     if ! tmux list-windows -t "$shared_session" -F '#{window_name}' | grep -qxF "$ticket_id_lower"; then
         tmux new-window -d -t "$shared_session:" -n "$ticket_id_lower" -c "$shared_dir" \
@@ -132,30 +122,14 @@ open_dedicated_session() {
     tmux switch-client -t "$ticket_id_lower"
 }
 
-setup_repo_wm() {
-    local repo_dir="$1"
-    cp "$workmate_dir/.env" "$repo_dir/.env"
-    cp "$workmate_dir/shopify.app.toml" "$repo_dir/shopify.app.toml"
-    ln -s ../../.env "$repo_dir/apps/web/.env"
-}
-
-setup_repo_nai() {
-    local repo_dir="$1"
-
-    # Root .env (used by docker-compose, vite loadEnv, and the per-app symlinks).
-    cp "$elc_teifi_apps_dir/.env" "$repo_dir/.env"
-
-    # Per-app Shopify CLI configs (gitignored). The repo has two apps; copy
-    # whichever the shared dir has linked. Skip silently if missing.
-    [[ -f "$elc_teifi_apps_dir/shopify.app.toml" ]] && cp "$elc_teifi_apps_dir/shopify.app.toml" "$repo_dir/shopify.app.toml"
-    [[ -f "$elc_teifi_apps_dir/shopify.app.rms.toml" ]] && cp "$elc_teifi_apps_dir/shopify.app.rms.toml" "$repo_dir/shopify.app.rms.toml"
-
-    # Backend apps load `dotenv/config` from cwd (`apps/web-{rms,talonone}/`)
-    # so each needs its own .env. Symlink to the root .env to keep one source of truth.
-    # Frontends don't need this — their vite config calls loadEnv(mode, workspaceRoot)
-    # which reads from the root .env directly.
-    ln -s ../../.env "$repo_dir/apps/web-rms/.env"
-    ln -s ../../.env "$repo_dir/apps/web-talonone/.env"
+copy_local_config() {
+    local repo_dir="$1" file link
+    for file in "$shared_dir"/.env "$shared_dir"/shopify.app*.toml; do
+        [[ -f "$file" ]] && cp "$file" "$repo_dir/"
+    done
+    while IFS= read -r link; do
+        ln -s "$(readlink "$link")" "$repo_dir/${link#"$shared_dir"/}"
+    done < <(find "$shared_dir/apps" -mindepth 2 -maxdepth 2 -name .env -type l 2>/dev/null)
 }
 
 if [[ "$ticket_status" == "Dev Scoping" ]]; then
@@ -166,11 +140,7 @@ else
 
     if [[ ! -d "$repo_dir" ]]; then
         git clone "$shared_remote" "$repo_dir"
-
-        case "$ticket_id_lower" in
-            wm-*)  setup_repo_wm "$repo_dir" ;;
-            nai-*) setup_repo_nai "$repo_dir" ;;
-        esac
+        copy_local_config "$repo_dir"
 
         git -C "$repo_dir" checkout "$branch_name" 2>/dev/null || git -C "$repo_dir" checkout -b "$branch_name"
     fi

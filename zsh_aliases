@@ -14,6 +14,7 @@ alias b='pnpm run build'
 alias s='pnpm start'
 alias d='pnpm run dev'
 alias df='pnpm run dev:full'
+alias dt='pnpm run dev --tunnel-url="$DEV_TUNNEL_URL"'
 alias t='pnpm test'
 alias bs='pnpm run build && npm run start'
 alias bt='pnpm run build && npm run test'
@@ -61,6 +62,3 @@ alias gdff='git difftool --tool=nvimdiff'
 
 # tmux
 alias tms='tmux a -t "$(tmux ls | perl -pe "s/^(.*?):.*$/\1/" | fzf --cycle)"'
-
-# teifi
-alias dt='pnpm run dev --tunnel-url=https://ricard-mallafre-lopezs-mac.cod-gecko.ts.net:8080'
