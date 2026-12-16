@@ -7,8 +7,9 @@
 # and jumps to it with a single keystroke.
 #
 # The list paints immediately from data tmux already has, then statuses fill in as
-# they resolve - fzf re-renders on a timer via `every(N):reload-sync`, and a detached
-# prober answers the slow question (is this screen actually moving?) in the background.
+# they resolve - a background feeder re-renders it every second and fzf reloads it when it
+# changed, and a detached prober answers the slow question (is this screen actually
+# moving?) in the background.
 # Rows that have not been answered yet show a spinner.
 #
 # Status sources, best first:
@@ -43,6 +44,9 @@
 #   hop <char> <query> <pane_id>
 #                         two-stage label press, called by fzf's transform
 #   probe <parent_pid>    background screen-diff loop, dies with its parent
+#   feed <parent_pid>     background render loop into $HERD_LIVE, dies with its parent
+#   tick <pane_id> <query>
+#                         every(1): reload the feeder's rows if they changed
 #   mode <filter|esc|clear>
 #                         modal filter / label-jump toggle, called by fzf's transform
 
@@ -73,10 +77,6 @@ DIFF_STALE_SECONDS=4
 # for a walk over ~900 processes. It is also the answer that changes least often, so the
 # prober keeps this cache warm and render just reads it. render only pays the cost itself
 # when the cache is older than this, which means outside the popup or on a cold start.
-#
-# This matters because fzf's --track blocks input while a reload is in flight ("query
-# input and cursor movement are disabled", per its man page), so anything render does on
-# the every(1) tick is felt directly as keyboard lag.
 AGENT_CACHE="$HERD_DIR/agent-panes"
 AGENT_CACHE_TTL=5
 
@@ -453,8 +453,8 @@ read_hook_state() {
 # -- render --------------------------------------------------------------------
 
 # render: one fzf item per line, as "pane_id<TAB>display".
-# Field 1 is the identity fzf tracks across reloads (--id-nth=1) and what the preview and
-# jump bindings receive; field 2 is what gets shown and searched. Note there is no
+# Field 1 is the pane id the preview and jump bindings receive; field 2 is what gets shown
+# and searched. Note there is no
 # --nth: it applies to the string AFTER --with-nth has already reduced the item to field
 # 2, so --nth=2 would look for a second field that no longer exists and match nothing.
 render() {
@@ -469,7 +469,7 @@ render() {
 
     # Column widths, shared with the legend header built in ui(). W_LOC has to hold the
     # longest "session:window (index)" - 28 fits "a-long-repo-name:claude (2)" with room.
-    local sub_w=$(( ${FZF_COLUMNS:-100} - W_LABEL - W_STATUS - W_AGE - W_LOC - 2 ))
+    local sub_w=$(( ${FZF_COLUMNS:-${HERD_COLS:-100}} - W_LABEL - W_STATUS - W_AGE - W_LOC - 2 ))
     (( sub_w < 20 )) && sub_w=20
 
     local label pane_id kind loc seed title
@@ -595,12 +595,11 @@ switch_label() {
 # the cursor is on, which is why fzf passes {1} - the pane id of the current item.
 hop() {
     local want="$1" query="${2:-}" cur="${3:-}"
-    local label pane_id rest n=0 rank=0 target=""
+    local label pane_id rest rank=0 target=""
 
     while IFS=$'\t' read -r label pane_id rest; do
-        n=$(( n + 1 ))
         [[ "$label" == "$want" ]] || continue
-        target="$pane_id"; rank="$n"
+        target="$pane_id"
         break
     done < <(collect | assign_labels)
 
@@ -612,32 +611,87 @@ hop() {
         return 0
     fi
 
-    # A filter now outlives filter mode, so the row number and the list position are no
-    # longer the same thing. pos() counts the rows fzf is SHOWING: with two matches, pos(2)
-    # lands on the second MATCH, and anything past the end clamps silently onto the last one
-    # (verified both). A rank taken from the full list would quietly send the cursor to the
-    # wrong agent.
-    #
-    # Rather than reimplement fzf's matching, ask fzf: --filter is the same matcher the UI
-    # runs, and with --no-sort it returns the matches in input order - which is the order
-    # pos() counts in (verified against the interactive list). Only paid while a filter is up.
-    if [[ -n "$query" ]]; then
-        rank=0
-        n=0
-        while IFS=$'\t' read -r pane_id rest; do
-            n=$(( n + 1 ))
-            [[ "$pane_id" == "$target" ]] || continue
-            rank="$n"
-            break
-        done < <("$self" render | tail -n +2 |
-                 fzf --filter="$query" --delimiter=$'\t' --with-nth=2 --no-sort --ansi 2>/dev/null)
-        # The label names an agent the filter is hiding. Moving the cursor somewhere
-        # arbitrary would be worse than doing nothing.
-        (( rank == 0 )) && return 0
-    fi
-
+    # The label names an agent the filter is hiding. Moving the cursor somewhere arbitrary
+    # would be worse than doing nothing.
+    visible_rank rank "$target" "$query" < <("$self" render | tail -n +2)
+    (( rank == 0 )) && return 0
     printf 'pos(%d)' "$rank"
     return 0
+}
+
+# visible_rank <outvar> <pane_id> <query>, rows on stdin: where the pane sits among the rows
+# fzf shows for <query>, 0 when the query hides it.
+#
+# pos() counts the shown rows, not the rows that exist: with two matches, pos(2) lands on the
+# second MATCH, and anything past the end clamps silently onto the last one (verified both).
+# Rather than reimplement fzf's matching, ask fzf: --filter is the same matcher the UI runs,
+# and with --no-sort it returns the matches in input order - the order pos() counts in.
+visible_rank() {
+    local -n __rank="$1"
+    local __want="$2" __query="${3:-}" __id __rest __n=0
+    __rank=0
+    while IFS=$'\t' read -r __id __rest; do
+        __n=$(( __n + 1 ))
+        if [[ "$__id" == "$__want" ]]; then
+            __rank="$__n"
+            return 0
+        fi
+    done < <(if [[ -n "$__query" ]]; then
+                 fzf --filter="$__query" --delimiter=$'\t' --with-nth=2 --no-sort --ansi 2>/dev/null
+             else
+                 cat
+             fi)
+}
+
+# -- live list -----------------------------------------------------------------
+
+# feed <parent_pid>: render once a second into $HERD_LIVE, so fzf's every(1) tick only reads
+# a file. Line 1 is "<generation> <pane ids in order>", the rows follow.
+feed() {
+    local parent_pid="$1" rows prev="" line ids gen=0 tmp="$HERD_LIVE.tmp"
+    while kill -0 "$parent_pid" 2>/dev/null; do
+        [[ -r "$HERD_COLS_FILE" ]] && read -r FZF_COLUMNS < "$HERD_COLS_FILE"
+        rows="$(render)"
+        if [[ "$rows" != "$prev" ]]; then
+            prev="$rows"
+            gen=$(( gen + 1 ))
+            ids=""
+            while IFS= read -r line; do ids+="${line%%$'\t'*},"; done <<< "$rows"
+            printf '%s %s\n%s\n' "$gen" "$ids" "$rows" > "$tmp" && mv "$tmp" "$HERD_LIVE"
+        fi
+        sleep 1
+    done
+}
+
+# tick <pane_id> <query>: every(1). Reloads only when the feeder produced new rows, and puts
+# the cursor back on <pane_id> only when the set or order of rows changed, because without
+# --track a reload keeps the cursor's position, not its agent.
+#
+# No --track: with --id-nth, fzf disables query input and cursor movement until a
+# reload-sync finishes (its man page), and keys pressed in that window were dropped -
+# measured, about 1 in 7 on a one-second reload.
+tick() {
+    local cur="${1:-}" query="${2:-}" cols="" gen ids seen_gen="" seen_ids="" rank=0
+    local actions="refresh-preview"
+
+    [[ -r "$HERD_COLS_FILE" ]] && read -r cols < "$HERD_COLS_FILE"
+    [[ -n "${FZF_COLUMNS:-}" && "$FZF_COLUMNS" != "$cols" ]] && printf '%s\n' "$FZF_COLUMNS" > "$HERD_COLS_FILE"
+
+    if [[ -r "$HERD_LIVE" ]] && read -r gen ids < "$HERD_LIVE"; then
+        [[ -r "$HERD_SEEN" ]] && read -r seen_gen seen_ids < "$HERD_SEEN"
+        if [[ "$gen" != "$seen_gen" ]]; then
+            printf '%s %s\n' "$gen" "$ids" > "$HERD_SEEN"
+            actions="reload-sync(tail -n +2 '$HERD_LIVE')+refresh-preview"
+            if [[ "$ids" != "$seen_ids" && -n "$cur" ]]; then
+                visible_rank rank "$cur" "$query" < <(tail -n +3 "$HERD_LIVE")
+                # With a query, fzf re-matches the reloaded list asynchronously, and a pos()
+                # that lands before that counts in the old matches.
+                [[ -n "$query" ]] && (( rank > 0 )) && actions+="+wait"
+                (( rank > 0 )) && actions+="+pos($rank)"
+            fi
+        fi
+    fi
+    printf '%s' "$actions"
 }
 
 # -- background prober ---------------------------------------------------------
@@ -655,8 +709,8 @@ probe() {
     while kill -0 "$parent_pid" 2>/dev/null; do
         first=()
 
-        # Keep the expensive pane->agent answer warm out here, so the every(1) render on
-        # the UI thread never has to pay for it and never blocks input on it.
+        # Keep the expensive pane->agent answer warm out here, so render never has to pay
+        # for it.
         refresh_agent_cache
 
         while IFS=$'\t' read -r pane_id kind _ _ _ _; do
@@ -749,15 +803,17 @@ ui() {
     # Child processes fzf spawns (reload, transform, preview) inherit this, which is how
     # `mode` finds the same mode file this UI owns.
     export HERD_MODE_FILE="$HERD_DIR/filter-mode.$$"
+    export HERD_LIVE="$HERD_DIR/live.$$" HERD_SEEN="$HERD_DIR/seen.$$" HERD_COLS_FILE="$HERD_DIR/cols.$$"
     MODE_FILE="$HERD_MODE_FILE"
-    rm -f "$MODE_FILE"
+    rm -f "$MODE_FILE" "$HERD_LIVE" "$HERD_SEEN" "$HERD_COLS_FILE"
 
     # Sweep anything a previous run left behind when it was killed hard enough that its
     # trap never ran, or between writing a cache tmp file and renaming it into place.
     # Every one of these is suffixed with the pid that owns it, so a dead pid is a safe
     # delete and a live one belongs to a popup open on another client.
     local orphan opid
-    for orphan in "$HERD_DIR"/rows.* "$HERD_DIR"/filter-mode.* \
+    for orphan in "$HERD_DIR"/rows.* "$HERD_DIR"/filter-mode.* "$HERD_DIR"/live.* \
+                  "$HERD_DIR"/seen.* "$HERD_DIR"/cols.* \
                   "$HERD_DIR"/agent-panes.* "$HERD_DIR"/screen-diff.* \
                   "$HERD_DIR"/labels.*; do
         [[ -e "$orphan" ]] || continue
@@ -785,13 +841,21 @@ ui() {
     # The prober outlives fzf unless we reap it - `enter` and the label keys use fzf's
     # `become`, which execs over the fzf process, so this shell's EXIT trap is the only
     # thing that still runs.
+    # fzf only learns its own width after it starts; until a tick reports it, the feeder and
+    # the first paint use the terminal's.
+    local rows_n
+    read -r rows_n HERD_COLS < <(stty size < /dev/tty 2>/dev/null)
+    export HERD_COLS
+
     "$self" probe "$$" >/dev/null 2>&1 &
     local probe_pid=$!
+    "$self" feed "$$" >/dev/null 2>&1 &
+    local feed_pid=$!
     # HUP matters as much as INT and TERM here: closing the terminal or a tmux
     # kill-session delivers SIGHUP, and without it in the list the temp files below
     # outlive the UI.
     # shellcheck disable=SC2064  # all values must expand now, not at trap time
-    trap "kill $probe_pid 2>/dev/null; rm -f '$MODE_FILE' '$HERD_DIR/rows.$$'" EXIT INT TERM HUP
+    trap "kill $probe_pid $feed_pid 2>/dev/null; rm -f '$MODE_FILE' '$HERD_DIR/rows.$$' '$HERD_LIVE' '$HERD_LIVE.tmp' '$HERD_SEEN' '$HERD_COLS_FILE'" EXIT INT TERM HUP
 
     local -a binds=()
     local c
@@ -809,8 +873,8 @@ ui() {
     # how long since its last tool call finished. It is blank for an inferred status,
     # because a screen diff says nothing about when anything happened.
     local header
-    header="[key] look, again to go  ⇧[KEY] go now  ↵ open  ⇥ preview  ^r reload"
-    header+="  / filter  ^/ drop it  M-a/⎋ close  ·  * = inferred"
+    header="[key] look, again to go  ⇧[KEY] go now  ↵ open  ⇥ preview  ^r reload"$'\n'
+    header+="/ filter  ^/ drop it  M-a/⎋ close  ·  * = inferred"
 
     # Render once up front so the initial cursor can be placed on the row that actually
     # wants attention, instead of on whatever happens to sort first - which, invoked from
@@ -844,8 +908,6 @@ ui() {
         --sync \
         --delimiter=$'\t' \
         --with-nth=2 \
-        --id-nth=1 \
-        --track \
         --no-sort \
         --cycle \
         --layout=reverse \
@@ -860,7 +922,7 @@ ui() {
         --preview="'$self' preview {1}" \
         --preview-window='down,55%,border-top,nowrap' \
         --preview-label=' live ' \
-        --bind "every(1):reload-sync('$self' render)+refresh-preview" \
+        --bind "every(1):transform('$self' tick {1} {q})" \
         --bind "ctrl-r:reload-sync('$self' render)+refresh-preview" \
         --bind 'tab:change-preview-window(down,75%,border-top|hidden|down,55%,border-top)' \
         --bind "enter:become('$self' switch {1})" \
@@ -911,6 +973,8 @@ case "${1:-open}" in
     switch-label) switch_label "${2:?label required}" ;;
     hop)          hop "${2:?label required}" "${3:-}" "${4:-}" ;;
     probe)        probe "${2:?parent pid required}" ;;
+    feed)         feed "${2:?parent pid required}" ;;
+    tick)         tick "${2:-}" "${3:-}" ;;
     mode)         mode "${2:?mode required}" "${3:-}" ;;
     *)            printf 'usage: %s [open|ui|render|preview <pane>|switch <pane>]\n' "${0##*/}" >&2; exit 2 ;;
 esac
