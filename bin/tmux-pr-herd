@@ -51,6 +51,13 @@
 #   lines     added and removed lines, green over red, thousands compacted to "1.2k"
 #   unres     unresolved review threads, bots included - the number in the miniature
 #
+# Filtering: a query word shaped `:column:value` keeps the PRs whose column contains value,
+# `:column:not:value` drops them; pr, files, unres and a value of `-` (unassigned) must match
+# exactly, and assignee matches any of the assignees. Every other word goes to fzf's own
+# matcher. The popup opens filtered by DEFAULT_QUERY; ^/ drops it.
+#
+# `r` opens a "PR #<number>" window running claude in the repo's own session (tmux-repo-window).
+#
 # Subcommands (only `open` is meant for humans):
 #   open                  launch the popup (default)
 #   ui                    the fzf UI; runs inside the popup
@@ -58,6 +65,9 @@
 #   preview <number>      miniature of one PR's unresolved review threads
 #   open-pr <number>      open a PR in the browser
 #   open-label <char>     resolve a hop label against the live list, then open
+#   claude <number>       open the PR's claude window in the repo's session
+#   filter-cols <query>   store the query's column filters, reload if they changed
+#   filter-text <query>   the query minus its column filters, for fzf's matcher
 #   hop <char> <query> <number>
 #                         two-stage label press, called by fzf's transform
 #   fetch                 one synchronous GraphQL call into the cache
@@ -93,9 +103,13 @@ PR_HERD_UI="${PR_HERD_UI:-$PR_DIR/ui.$$}"
 FETCH_INTERVAL=45
 
 # Hop label pool: home row first, then outward by reach. Every letter is bound, so typing
-# does not filter until you press `/` (see `mode`). Same pool as herd, so the same PR and
-# the same agent tend to keep the same key in your fingers.
-LABEL_POOL=(a s d f j k l g h e i o r t u w y p q v c n m b x z)
+# does not filter until you press `/` (see `mode`). Herd's pool minus `r`, which opens a
+# claude window here, so the same PR and the same agent tend to keep the same key in your
+# fingers.
+LABEL_POOL=(a s d f j k l g h e i o t u w y p q v c n m b x z)
+
+DEFAULT_QUERY=":assignee:nikensss :author:not:nikensss"
+FILTER_COLUMNS=(pr state ticket title stack author assignee files unres)
 
 # Assignments are remembered here so a label sticks to a PR for good. Hashing alone is not
 # enough: 26 slots and 21 open PRs collide constantly (birthday problem), and a colliding
@@ -148,7 +162,8 @@ W_UNRES=6
 
 # -- small helpers -------------------------------------------------------------
 
-# pad <outvar> <string> <width>: pad or truncate to exactly <width> display cells.
+# pad <outvar> <string> <width>: pad or truncate to exactly <width> display cells, the last of
+# which is always blank, so a cell that fills its column cannot run into the next one.
 # Bash counts characters (not bytes) for ${#s} under a UTF-8 locale, and the padding we add
 # is ASCII, so this stays correct for a title with multibyte text. A plain printf '%-*s'
 # pads by bytes and drifts on both.
@@ -158,7 +173,7 @@ W_UNRES=6
 pad() {
     local -n __out="$1"
     local __s="$2" __w="$3"
-    (( ${#__s} > __w )) && __s="${__s:0:__w-1}…"
+    (( ${#__s} > __w - 1 )) && __s="${__s:0:__w-2}…"
     printf -v __out '%s%*s' "$__s" $(( __w - ${#__s} )) ''
 }
 
@@ -308,6 +323,7 @@ need_repo() {
 read -r -d '' GQL <<'GRAPHQL'
 query($owner:String!, $name:String!) {
   repository(owner:$owner, name:$name) {
+    defaultBranchRef { name }
     pullRequests(states:OPEN, first:50, orderBy:{field:UPDATED_AT, direction:DESC}) {
       nodes {
         number title isDraft url updatedAt
@@ -395,8 +411,8 @@ fetcher() {
 # The list projection. One jq pass over the cache turns each PR into the cells a row needs plus
 # its URL, so render() never parses JSON itself and never forks per cell.
 #
-# The unresolved count stays field 6: ui() picks the opening cursor position with an awk over
-# this same projection, by field number. New cells go after it, never in front of it.
+# ui() picks the opening cursor position with an awk over rows(), which is this projection with
+# a label in front, by field number. New cells go at the end, never in front of the others.
 #
 # The ticket is the first Linear-style key found anywhere in the title, which covers both
 # shapes that occur in practice: "[ABC-123] ..." and "feat(checkout): ... (XYZ-45)". A
@@ -433,10 +449,13 @@ def stack_of($parent; $num):
   | { root: .at, depth: .depth };
 
 .data.repository.pullRequests.nodes as $prs
+| (.data.repository.defaultBranchRef.name // "") as $trunk
 # Cross-repository PRs are skipped here on purpose: their head branch lives in a fork, so no
 # base ref in this repo can point at it, and a fork branch that happens to share a name with a
-# local one would otherwise invent a parent.
-| ( [ $prs[] | select(.isCrossRepository | not) | { key: .headRefName, value: .number } ]
+# local one would otherwise invent a parent. So is a promotion PR out of the default branch
+# (staging -> production), which would otherwise parent every PR that targets that branch.
+| ( [ $prs[] | select((.isCrossRepository | not) and .headRefName != $trunk)
+             | { key: .headRefName, value: .number } ]
     | from_entries ) as $by_head
 | ( [ $prs[] | { key: (.number|tostring), value: ($by_head[.baseRefName] // null) } ]
     | from_entries ) as $parent
@@ -477,7 +496,8 @@ def stack_of($parent; $num):
     (.changedFiles|tostring),
     (.additions|tostring),
     (.deletions|tostring),
-    .url
+    .url,
+    ([.assignees.nodes[].login] | if length == 0 then "-" else join(" ") end)
   ] | @tsv
 JQ
 
@@ -573,14 +593,130 @@ assign_labels() {
     } > "$tmp" 2>/dev/null && mv "$tmp" "$LABEL_MAP" 2>/dev/null || rm -f "$tmp" 2>/dev/null
 }
 
+# -- column filters ------------------------------------------------------------
+
+QUERY_COLS=""; QUERY_TEXT=""
+
+# split_query <query>: QUERY_COLS gets one "column<TAB>negated<TAB>value" line per complete
+# filter word, QUERY_TEXT the words left for fzf. A filter still being typed (":auth",
+# ":author:", ":author:not") is dropped rather than searched, so it cannot empty the list.
+split_query() {
+    local -a words=() text=() cols=()
+    local word rest col neg
+    read -ra words <<< "${1:-}"
+    for word in "${words[@]}"; do
+        if [[ "$word" != :* ]]; then
+            text+=("$word")
+            continue
+        fi
+        rest="${word#:}"
+        [[ "$rest" == *:* ]] || continue
+        col="${rest%%:*}"
+        rest="${rest#*:}"
+        neg=0
+        if [[ "${rest,,}" == not:* ]]; then
+            neg=1
+            rest="${rest:4}"
+        fi
+        [[ -z "$col" || -z "$rest" || "${rest,,}" == "not" ]] && continue
+        cols+=("${col,,}"$'\t'"$neg"$'\t'"$rest")
+    done
+    QUERY_TEXT="${text[*]}"
+    local IFS=$'\n'
+    QUERY_COLS="${cols[*]}"
+}
+
+unknown_column() {
+    local -n __out="$1"
+    local __col __rest __known
+    __out=""
+    [[ -r "$PR_HERD_UI.cols" ]] || return 0
+    while IFS=$'\t' read -r __col __rest; do
+        for __known in "${FILTER_COLUMNS[@]}"; do
+            [[ "$__col" == "$__known" ]] && continue 2
+        done
+        __out="$__col"
+        return 0
+    done < "$PR_HERD_UI.cols"
+}
+
+filter_cols() {
+    local -a cols=() negs=() vals=()
+    local col neg val
+    if [[ -r "$PR_HERD_UI.cols" ]]; then
+        while IFS=$'\t' read -r col neg val; do
+            cols+=("$col"); negs+=("$neg"); vals+=("${val,,}")
+        done < "$PR_HERD_UI.cols"
+    fi
+    if (( ${#cols[@]} == 0 )); then
+        cat
+        return 0
+    fi
+
+    local row num state ident author assign unres stack files adds dels url assignees
+    local i cell keep hit
+    while IFS= read -r row; do
+        IFS=$'\t' read -r num state ident author assign unres stack files adds dels url assignees <<< "$row"
+        keep=1
+        for i in "${!cols[@]}"; do
+            val="${vals[i]}"
+            case "${cols[i]}" in
+                pr)           cell="$num"; val="${val#\#}" ;;
+                state)        cell="$state" ;;
+                ticket|title) cell="$ident" ;;
+                stack)        cell="$stack" ;;
+                author)       cell="$author" ;;
+                assignee)     cell="$assignees" ;;
+                files)        cell="$files" ;;
+                unres)        cell="${unres%+}" ;;
+                *)            keep=0; break ;;
+            esac
+            cell="${cell,,}"
+            case "${cols[i]}:$val" in
+                pr:*|files:*|unres:*|*:-) [[ "$cell" == "$val" ]] && hit=1 || hit=0 ;;
+                *)                        [[ "$cell" == *"$val"* ]] && hit=1 || hit=0 ;;
+            esac
+            if (( hit == negs[i] )); then
+                keep=0
+                break
+            fi
+        done
+        (( keep )) && printf '%s\n' "$row"
+    done
+}
+
+# Filtered before labelling, so that the rows on screen get the keys, not the PRs the filter hides.
+rows() {
+    jq -r "$LIST_JQ" "$JSON" 2>/dev/null | filter_cols | assign_labels
+}
+
+filter_cols_changed() {
+    local prev=""
+    split_query "${1:-}"
+    [[ -r "$PR_HERD_UI.cols" ]] && prev="$(< "$PR_HERD_UI.cols")"
+    [[ "$QUERY_COLS" == "$prev" ]] && return 0
+    store_cols
+    printf "reload-sync('%s' render)" "$self"
+}
+
+# fzf runs --disabled and searches only this, so it never matches the column filters themselves.
+filter_text() {
+    split_query "${1:-}"
+    printf '%s' "$QUERY_TEXT"
+}
+
+store_cols() {
+    if [[ -n "$QUERY_COLS" ]]; then
+        printf '%s\n' "$QUERY_COLS" > "$PR_HERD_UI.cols"
+    else
+        : > "$PR_HERD_UI.cols"
+    fi
+}
+
 # note_row <text>: a single full-width item that is not a PR - an error, or the cold start.
 #
-# Field 1 is "-" rather than empty, which matters more than it looks: with --track and
-# --id-nth=1 fzf follows the current item across a reload BY that field, and an empty id
-# never resolves against the reloaded list. The first fetch would then land, the list would
-# genuinely reload to 23 pull requests, and the popup would go on drawing the "fetching …"
-# row it could no longer find - the cold start never repainted. Every consumer of field 1
-# already rejects a non-numeric id, so "-" is inert everywhere else.
+# Field 1 is "-" rather than empty because --id-nth=1 identifies items across a reload by that
+# field. Every consumer of field 1 already rejects a non-numeric id, so "-" is inert.
 note_row() {
     printf -- '-\t%s%s%s\n' "$E_DIM" "$1" "$RESET"
 }
@@ -600,8 +736,11 @@ render() {
     # measured itself yet and reports 0 (observed: 0 at start, 115 on the resize a second
     # later). Taken literally that yields a negative budget, the ticket column collapses to
     # its floor, and the pinned column-name row paints truncated. Anything implausibly narrow
-    # therefore means "not known yet", not "very narrow window".
+    # therefore means "not known yet", not "very narrow window", and falls back to the width
+    # ui() measured before fzf took the terminal.
     local cols="${FZF_COLUMNS:-0}"
+    [[ "$cols" == *[!0-9]* ]] && cols=0
+    (( cols < 40 )) && cols="${PR_HERD_COLS:-0}"
     [[ "$cols" == *[!0-9]* ]] && cols=0
     (( cols < 40 )) && cols=100
 
@@ -647,12 +786,18 @@ render() {
         note_row "fetching $OWNER/$NAME …"
         return 0
     fi
+    local unknown
+    unknown_column unknown
+    if [[ -n "$unknown" ]]; then
+        note_row "no column '$unknown' - filter on ${FILTER_COLUMNS[*]}"
+        return 0
+    fi
 
-    local label num state ident author assign unres stack files adds dels url
+    local label num state ident author assign unres stack files adds dels url assignees
     local glyph text colour unres_colour stack_colour
     local any=0
 
-    while IFS=$'\t' read -r label num state ident author assign unres stack files adds dels url; do
+    while IFS=$'\t' read -r label num state ident author assign unres stack files adds dels url assignees; do
         any=1
         case "$state" in
             draft)    glyph="○"; text="draft";    colour="$E_IDLE" ;;
@@ -696,9 +841,14 @@ render() {
             "$c_lines" \
             "$unres_colour" "$c_unres" \
             "$RESET"
-    done < <(jq -r "$LIST_JQ" "$JSON" 2>/dev/null | assign_labels)
+    done < <(rows)
 
-    (( any )) || note_row "no open pull requests in $OWNER/$NAME"
+    (( any )) && return 0
+    if [[ -s "$PR_HERD_UI.cols" ]]; then
+        note_row "no open pull requests in $OWNER/$NAME match the filter"
+    else
+        note_row "no open pull requests in $OWNER/$NAME"
+    fi
 }
 
 # -- preview -------------------------------------------------------------------
@@ -826,18 +976,23 @@ footer() {
 # swallow keystrokes that land while it is in flight - measured, five rapid ctrl-f presses
 # arriving as four. Gating on the stamp means the steady state is a footer repaint and
 # nothing else, and a reload happens once per fetch, which is when the list actually changed.
+#
+# The cursor is put back on <current> by position rather than with --track: under tracking,
+# the search fzf runs right after a column-filter reload was dropped and the list stayed
+# unsearched (observed on fzf 0.75).
 tick() {
-    local stamp last actions
+    local cur="${1:-}" query="${2:-}" stamp last actions rank=0
     stamp="$(cat "$STAMP" 2>/dev/null)"
     last="$(cat "$PR_HERD_UI.seen" 2>/dev/null)"
 
     printf -v actions 'change-footer(%s)' "$(footer)"
     if [[ "$stamp" != "$last" ]]; then
         printf '%s' "$stamp" > "$PR_HERD_UI.seen"
-        printf "%s+reload-sync('%s' render)+refresh-preview" "$actions" "$self"
-    else
-        printf '%s' "$actions"
+        actions+="+reload-sync('$self' render)+refresh-preview"
+        [[ -n "$cur" && "$cur" != *[!0-9]* ]] && visible_rank rank "$cur" "$query"
+        (( rank > 0 )) && actions+="+pos($rank)"
     fi
+    printf '%s' "$actions"
 }
 
 # refresh: ctrl-r. Ask the fetcher to go now rather than fetching on the UI thread, which
@@ -884,8 +1039,17 @@ open_label() {
             open_pr "$num"
             return $?
         fi
-    done < <(jq -r "$LIST_JQ" "$JSON" 2>/dev/null | assign_labels)
+    done < <(rows)
     tmux display-message "pr-herd: no pull request labelled '$want'" 2>/dev/null
+    return 1
+}
+
+claude_window() {
+    local num="${1:-}" remote
+    [[ "$num" == *[!0-9]* || -z "$num" ]] && return 1
+    remote="$(git remote get-url origin 2>/dev/null)" || return 1
+    "$self_dir/tmux-repo-window" "$remote" "PR #$num" claude && return 0
+    tmux display-message "pr-herd: could not open the claude window for PR #$num" 2>/dev/null
     return 1
 }
 
@@ -900,15 +1064,14 @@ open_label() {
 # the cursor is on, which is why fzf passes {1} - the number of the current item.
 hop() {
     local want="$1" query="${2:-}" cur="${3:-}"
-    local label num rest n=0 rank=0 target=""
+    local label num rest rank=0 target=""
     need_repo || return 0
 
     while IFS=$'\t' read -r label num rest; do
-        n=$(( n + 1 ))
         [[ "$label" == "$want" ]] || continue
-        target="$num"; rank="$n"
+        target="$num"
         break
-    done < <(jq -r "$LIST_JQ" "$JSON" 2>/dev/null | assign_labels)
+    done < <(rows)
 
     # No such label: emit nothing rather than an action, so the keypress is a no-op.
     [[ -z "$target" ]] && return 0
@@ -918,31 +1081,41 @@ hop() {
         return 0
     fi
 
-    # A filter can now outlive filter mode, and pos() counts the rows fzf is SHOWING, not the
-    # rows that exist: with two matches, pos(2) lands on the second MATCH, and anything past
-    # the end clamps silently onto the last one (verified both). So a rank taken from the full
-    # list would quietly send the cursor to the wrong pull request.
-    #
-    # Rather than reimplement fzf's matching, ask fzf: --filter is the same matcher the UI
-    # runs, and with --no-sort it returns the matches in input order - the order pos() counts
-    # in (verified against the interactive list). Only paid while a filter is up.
-    if [[ -n "$query" ]]; then
-        rank=0
-        n=0
-        while IFS=$'\t' read -r num rest; do
-            n=$(( n + 1 ))
-            [[ "$num" == "$target" ]] || continue
-            rank="$n"
-            break
-        done < <("$self" render | tail -n +2 |
-                 fzf --filter="$query" --delimiter=$'\t' --with-nth=2 --no-sort --ansi 2>/dev/null)
-        # The label names a pull request the filter is hiding. Moving the cursor somewhere
-        # arbitrary would be worse than doing nothing.
-        (( rank == 0 )) && return 0
-    fi
-
+    # The label names a pull request the filter is hiding. Moving the cursor somewhere
+    # arbitrary would be worse than doing nothing.
+    visible_rank rank "$target" "$query"
+    (( rank == 0 )) && return 0
     printf 'pos(%d)' "$rank"
     return 0
+}
+
+# visible_rank <outvar> <number> <query>: where a PR sits among the rows fzf is SHOWING for
+# <query>, 0 when the query hides it.
+#
+# pos() counts the shown rows, not the rows that exist: with two matches, pos(2) lands on the
+# second MATCH, and anything past the end clamps silently onto the last one (verified both).
+# Rather than reimplement fzf's matching, ask fzf: --filter is the same matcher the UI runs,
+# and with --no-sort it returns the matches in input order - the order pos() counts in
+# (verified against the interactive list). Only paid while there is free text; the column
+# filters are already applied by rows() and render.
+visible_rank() {
+    local -n __rank="$1"
+    local __want="$2" __num __n=0
+    __rank=0
+    split_query "${3:-}"
+    while IFS= read -r __num; do
+        __n=$(( __n + 1 ))
+        if [[ "$__num" == "$__want" ]]; then
+            __rank="$__n"
+            return 0
+        fi
+    done < <(if [[ -z "$QUERY_TEXT" ]]; then
+                 rows | cut -f2
+             else
+                 "$self" render | tail -n +2 |
+                     fzf --filter="$QUERY_TEXT" --delimiter=$'\t' --with-nth=2 --no-sort --ansi 2>/dev/null |
+                     cut -f1
+             fi)
 }
 
 # -- modal filter --------------------------------------------------------------
@@ -963,13 +1136,14 @@ mode() {
     case "$which" in
         filter)
             for c in "${LABEL_POOL[@]}"; do actions+="unbind($c)+unbind(${c^^})+"; done
-            actions+="change-prompt(filter> )"
+            actions+="unbind(r)+change-prompt(filter> )"
             : > "$PR_HERD_UI.filter"
             ;;
         esc)
             if [[ -e "$PR_HERD_UI.filter" ]]; then
                 rm -f "$PR_HERD_UI.filter"
                 for c in "${LABEL_POOL[@]}"; do actions+="rebind($c)+rebind(${c^^})+"; done
+                actions+="rebind(r)+"
                 if [[ -n "$query" ]]; then
                     actions+="change-prompt(pr [filter]> )"
                 else
@@ -1009,6 +1183,8 @@ ui() {
     printf '1' > "$PR_HERD_UI.off"
     printf '0' > "$PR_HERD_UI.size"
     rm -f "$PR_HERD_UI.filter" "$PR_HERD_UI.seen" "$PR_HERD_UI.maxoff"
+    split_query "$DEFAULT_QUERY"
+    store_cols
 
     # Sweep anything a previous run left behind when it was killed hard enough that its trap
     # never ran. Every one of these is suffixed with the pid that owns it, so a dead pid is a
@@ -1051,19 +1227,20 @@ ui() {
     # Two lines rather than one: the popup is 90% of the client, so on a 120-column terminal
     # a single 135-column legend loses its own closing key to the ellipsis.
     local header
-    header="[key] look, again to open  ⇧[KEY] open now  ↵ open in browser"$'\n'
-    header+="^f/^b threads  ^n/^p list  ⇥ resize  ^r refresh  / filter  ^/ drop it  M-p/⎋ close"
+    header="[key] look, again to open  ⇧[KEY] open now  ↵ open in browser  r claude window"$'\n'
+    header+="^f/^b threads  ^n/^p list  ⇥ resize  ^r refresh  / filter, :col:[not:]value  ^/ drop it  M-p/⎋ close"
 
     # Render once up front so the initial cursor can be placed on the row that actually wants
     # attention rather than on whatever sorted first. Order of preference: the first PR with
     # unresolved threads, then the first row at all.
     #
-    # This copy is padded to a default width, because only fzf knows how wide the popup ended
-    # up and it exports that as FZF_COLUMNS to its own children. So `start` immediately
-    # re-renders through fzf, which re-takes the pinned column-name row along with the items
-    # (verified) and lands every column where the real width puts it. Without that the popup
-    # opened with a layout built for 100 columns and kept it until the next fetch landed -
-    # up to a full FETCH_INTERVAL of visibly wrong padding on a warm cache.
+    # This copy is padded to the terminal width measured here, which is the width fzf's list
+    # gets. Leaving it to a re-render through fzf does not work: on fzf 0.75 a reload only
+    # sometimes re-takes the pinned column-name row (observed), so the names stayed laid out
+    # for 100 columns above rows laid out for the real width until the next fetch landed.
+    local rows_n
+    read -r rows_n PR_HERD_COLS < <(stty size < /dev/tty 2>/dev/null)
+    export PR_HERD_COLS
     local rows_file="$PR_HERD_UI.rows"
     "$self" render > "$rows_file"
 
@@ -1071,8 +1248,7 @@ ui() {
     # than off the painted line - the row ends in a reset sequence and every attempt to
     # recover a cell from it is a parse of our own output.
     local pos=1 first_unres=""
-    first_unres="$(jq -r "$LIST_JQ" "$JSON" 2>/dev/null \
-        | awk -F'\t' '($6 + 0) > 0 { print NR; exit }')"
+    first_unres="$(rows | awk -F'\t' '($7 + 0) > 0 { print NR; exit }')"
     [[ -n "$first_unres" && "$first_unres" != *[!0-9]* ]] && pos="$first_unres"
 
     local status=0
@@ -1082,24 +1258,26 @@ ui() {
         --delimiter=$'\t' \
         --with-nth=2 \
         --id-nth=1 \
-        --track \
         --no-sort \
         --cycle \
         --layout=reverse \
         --info=inline-right \
-        --prompt='pr> ' \
+        --disabled \
+        --query="$DEFAULT_QUERY" \
+        --prompt='pr [filter]> ' \
         --pointer='▶' \
         --header="$header" \
         --header-first \
         --header-lines=1 \
         --footer="$(footer)" \
         --color='header:#71717a,footer:#71717a' \
-        --bind "start:pos($pos)+reload-sync('$self' render)" \
+        --bind "start:pos($pos)+transform-search('$self' filter-text {q})" \
+        --bind "change:transform('$self' filter-cols {q})+transform-search('$self' filter-text {q})" \
         --bind "resize:reload-sync('$self' render)" \
         --preview="'$self' preview {1}" \
         --preview-window="$(pw_spec 0 1)" \
         --preview-label=' unresolved review threads ' \
-        --bind "every(1):transform('$self' tick)" \
+        --bind "every(1):transform('$self' tick {1} {q})" \
         --bind "focus:transform('$self' pscroll reset)" \
         --bind "ctrl-f:transform('$self' pscroll 1)" \
         --bind "ctrl-b:transform('$self' pscroll -1)" \
@@ -1108,6 +1286,7 @@ ui() {
         --bind "ctrl-r:transform('$self' refresh)" \
         --bind "tab:transform('$self' pwsize)" \
         --bind "enter:become('$self' open-pr {1})" \
+        --bind "r:become('$self' claude {1})" \
         --bind "/:transform('$self' mode filter)" \
         --bind "esc:transform('$self' mode esc {q})" \
         --bind "ctrl-/:transform('$self' mode clear)" \
@@ -1152,10 +1331,13 @@ case "${1:-open}" in
     preview)     preview "${2:-}" ;;
     open-pr)     open_pr "${2:-}" ;;
     open-label)  open_label "${2:?label required}" ;;
+    claude)      claude_window "${2:-}" ;;
+    filter-cols) filter_cols_changed "${2:-}" ;;
+    filter-text) filter_text "${2:-}" ;;
     hop)         hop "${2:?label required}" "${3:-}" "${4:-}" ;;
     fetch)       fetch ;;
     fetcher)     need_repo && fetcher "${2:?parent pid required}" ;;
-    tick)        need_repo && tick ;;
+    tick)        need_repo && tick "${2:-}" "${3:-}" ;;
     pscroll)     pscroll "${2:?delta required}" ;;
     pwsize)      pwsize ;;
     refresh)     need_repo && refresh ;;
