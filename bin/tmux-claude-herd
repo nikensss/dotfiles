@@ -127,7 +127,8 @@ W_LOC=28
 
 # -- small helpers -------------------------------------------------------------
 
-# pad <outvar> <string> <width>: pad or truncate to exactly <width> display cells.
+# pad <outvar> <string> <width>: pad or truncate to exactly <width> display cells, the last
+# of which is always blank, so a cell that fills its column cannot run into the next one.
 # Bash counts characters (not bytes) for ${#s} under a UTF-8 locale, and the padding we
 # add is ASCII, so this stays correct for braille glyphs and for task summaries with
 # multibyte text. A plain printf '%-*s' pads by bytes and drifts on both.
@@ -137,7 +138,7 @@ W_LOC=28
 pad() {
     local -n __out="$1"
     local __s="$2" __w="$3"
-    (( ${#__s} > __w )) && __s="${__s:0:__w-1}…"
+    (( ${#__s} > __w - 1 )) && __s="${__s:0:__w-2}…"
     printf -v __out '%s%*s' "$__s" $(( __w - ${#__s} )) ''
 }
 
