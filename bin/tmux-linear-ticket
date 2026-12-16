@@ -67,17 +67,6 @@ then_shell() {
     printf 'trap : INT; %s; exec %s' "$1" "$SHELL"
 }
 
-ensure_shared_session() {
-    if [[ ! -d "$shared_dir" ]]; then
-        git clone "$shared_remote" "$shared_dir"
-    fi
-
-    if ! tmux has-session -t="$shared_session" 2>/dev/null; then
-        tmux new-session -ds "$shared_session" -c "$shared_dir" -n "$shared_session" \
-            "$SHELL" -ic "$(then_shell "pnpm :ci && pnpm :build")"
-    fi
-}
-
 open_shared_session() {
     current_session=$(tmux display-message -p '#S')
     picker_window=""
@@ -89,20 +78,7 @@ open_shared_session() {
     claude_cmd="claude"
     [[ -n "$LINEAR_SCOPING_SKILL" ]] && claude_cmd="claude \"$LINEAR_SCOPING_SKILL $ticket_id_lower\""
 
-    if ! tmux list-windows -t "$shared_session" -F '#{window_name}' | grep -qxF "$ticket_id_lower"; then
-        tmux new-window -d -t "$shared_session:" -n "$ticket_id_lower" -c "$shared_dir" \
-            "$SHELL" -ic "$(then_shell "$claude_cmd")"
-    else
-        pane_cmd=$(tmux display-message -p -t "$shared_session:=$ticket_id_lower" '#{pane_current_command}')
-        case "$pane_cmd" in
-            zsh|bash|fish|sh) tmux send-keys -t "$shared_session:=$ticket_id_lower" "$claude_cmd" Enter ;;
-        esac
-    fi
-
-    if [[ -z "$picker_window" ]]; then
-        tmux switch-client -t "$shared_session"
-    fi
-    tmux select-window -t "$shared_session:=$ticket_id_lower"
+    "$HOME/bin/tmux-repo-window" "$shared_remote" "$ticket_id_lower" "$claude_cmd" || exit 1
 
     if [[ -n "$picker_window" ]]; then
         tmux kill-window -t "$shared_session:$picker_window"
@@ -133,7 +109,6 @@ copy_local_config() {
 }
 
 if [[ "$ticket_status" == "Dev Scoping" ]]; then
-    ensure_shared_session
     open_shared_session
 else
     repo_dir="$HOME/repos/$ticket_id_lower"
