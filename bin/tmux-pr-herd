@@ -1048,7 +1048,8 @@ claude_window() {
     local num="${1:-}" remote
     [[ "$num" == *[!0-9]* || -z "$num" ]] && return 1
     remote="$(git remote get-url origin 2>/dev/null)" || return 1
-    "$self_dir/tmux-repo-window" "$remote" "PR #$num" claude && return 0
+    "$self_dir/tmux-repo-window" "$remote" "PR #$num" \
+        "claude \"can you please help me review PR #$num?\"" && return 0
     tmux display-message "pr-herd: could not open the claude window for PR #$num" 2>/dev/null
     return 1
 }
